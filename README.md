@@ -13,154 +13,245 @@
 
 ---
 
-# Parallel Data Exchange using MPI
+# Parallel 3D Stencil Computation & Isovalue Extraction using MPI
 
 ## Overview
 
-This project implements a **parallel data exchange pattern using MPI**, where each process communicates with other processes located at fixed distances (`D1` and `D2`) in a ring-like topology. Every process exchanges data with its `D1` and `D2` neighbours over `T` iterations, and the goal is to analyze how **communication overhead** affects execution time as the system is scaled across:
+This project implements a **distributed-memory 3D stencil computation and isovalue (voxel) intersection pipeline using MPI**. The global simulation domain is decomposed across a 3D Cartesian process grid `(px, py, pz)`, and each process:
 
-- Number of processes: `P = 8, 16, 32`
-- Data sizes: `M = 262144, 1048576` (doubles per message)
-- 5 repeated runs per `(P, M)` configuration, to capture run-to-run timing variability
+1. Owns a local sub-domain `(nx, ny, nz)` wrapped in a **halo region**
+2. Performs **halo exchange** with its 6 face-neighbours using non-blocking MPI
+3. Computes a **`d`-point stencil** (spatial average) over its local sub-domain for `T` timesteps, on `F` independent scalar fields
+4. Extracts **isovalue intersections** (marching-cubes-style voxel tests) from the stencil results at every timestep
 
-Results are visualized as **boxplots**, which let us see not just the average execution time per configuration but also its spread — a much better picture of real-world scalability than a single number per data point.
+The design is built around **communication–computation overlap**: halo exchanges are issued with `MPI_Isend`/`MPI_Irecv` and the CPU works on interior (halo-independent) data while the network transfers boundary data in the background.
+
+Performance is measured across:
+- Number of processes: `P = 32, 48, 64, 96`
+- Grid size: `N = 120, 240` (global domain dimension)
+- 5 repeated runs per `(P, N)` configuration
+
+Results are visualized as **boxplots** to capture both average execution time and its run-to-run variability.
 
 ---
 
-## Communication Pattern
+## Code Logic and Implementation
 
-Each process:
-- Sends data **forward** to processes at distance `D1` and `D2`
-- Receives updated data **back** from those same processes
-- Handles boundary conditions when destination ranks exceed the total process count
+### 1. 3D Domain Decomposition and Layout
 
-This creates a **bidirectional communication workflow** with synchronization and message passing. To maximize parallelism, processes are grouped into **independent communication blocks** (see `Group22.pdf`, Section 1.2) so that non-interfering sends/receives can proceed concurrently, and only dependent blocks are serialized.
+The global simulation space is partitioned into a Cartesian grid of processes defined by `(px, py, pz)`. Each process manages a local sub-domain `(nx, ny, nz)`.
 
-At the end of the run, each process computes the maximum value it received from its `D1` and `D2` neighbours (`MaxD1`, `MaxD2`), and these are reduced to rank 0 for reporting alongside the elapsed time.
+- **Halo regions and total dimensions**: each sub-domain is wrapped in a "ghost"/halo region of thickness `h = d / 6`, giving a total per-process allocation of:
+
+  ```
+  nx_tot = nx + 2h,  ny_tot = ny + 2h,  nz_tot = nz + 2h
+  ```
+
+  Real data occupies indices `h .. nx+h-1` (and similarly for y, z); the surrounding band is halo.
+
+- **Memory serialization**: data is stored as a 1D contiguous `double` array, indexed via:
+
+  ```c
+  IDX(x, y, z) = x * (ny_tot * nz_tot) + y * nz_tot + z
+  ```
+
+  Z is the fastest-changing index, so the innermost loop accesses contiguous memory — this keeps cache misses low during the hot stencil loop.
+
+### 2. Halo Exchange
+
+Each process exchanges data across all 6 faces with its neighbours using `MPI_Isend` / `MPI_Irecv`. Boundary processes use `MPI_PROC_NULL` for non-existent neighbours, so the exchange logic stays **uniform** regardless of a process's position in the grid — no special-casing needed at the domain edges.
+
+Custom `MPI_Type_indexed` datatypes describe each face (X, Y, Z; both send and receive sides), enabling **zero-copy** transfer of non-contiguous 3D face data straight out of the 1D buffer, without manual packing/unpacking.
+
+### 3. The `d`-Point Stencil
+
+The stencil approximates a physical property by averaging neighbouring points:
+
+- **Stencil masking**: a `weight_mask` marks each neighbour as valid (`1.0`) or invalid (`0.0`) — points on the true global boundary don't have a full neighbour set.
+- **Normalization**: a precomputed `divisors` array stores the count of valid neighbours per point, so the average is correct even near boundaries.
+
+### 4. Isovalue Intersection (Voxel Analysis)
+
+- Each voxel is a `1×1×1` unit cube; its 8 corner values are sampled.
+- A voxel is flagged as **intersected** iff `min(corners) ≤ isovalue ≤ max(corners)`.
+
+**Ownership / deduplication**: voxels straddling a process boundary are owned only by the process with the **lower rank coordinate** in that dimension ("right-ordering" rule). Additional index bounds prevent edges/corners shared by the X, Y, Z boundary faces from being double-counted within a single process.
+
+---
+
+## Code Optimizations
+
+### Communication–Computation Overlap (Latency Hiding)
+
+**Stencil computation:**
+1. Initiate halo exchange (`MPI_Isend` / `MPI_Irecv`)
+2. Compute the stencil for the **inner core** (points independent of neighbour data) while data is in transit
+3. `MPI_Waitall` to synchronize
+4. Compute the stencil for the **boundary slabs** (neighbour-dependent regions)
+
+**Isovalue computation:**
+1. Initiate halo exchange of the updated stencil results
+2. Concurrently process all **internal voxels** that don't cross a process boundary
+3. `MPI_Waitall` to synchronize
+4. Process the remaining **straddling voxels** via `compute_ngbr_isovalues`
+
+This dual-layered overlap keeps each process doing useful work for nearly the entire halo-exchange latency window.
+
+### Advanced MPI Datatypes (Zero-Copy Transfer)
+
+`MPI_Type_indexed` lets MPI understand the non-contiguous layout of a 3D face directly in the 1D buffer, avoiding manual buffer packing overhead entirely.
 
 ---
 
 ## Project Structure
 
 ```
-├── src.c                          # MPI implementation
-├── plot_timing_boxplot.py         # Python/Matplotlib boxplot generator
-├── timing.txt                     # Raw execution timing results
-├── timing_boxplot.png             # Final boxplot output
-├── job_output_files               # SLURM job output files directory
-├── job_scripts                    # SLURM job scripts directory
-├── Group22.pdf                    # Detailed project report
-└── README.md                      # Project documentation
+├── src.c                    # MPI implementation (decomposition, halo exchange, stencil, isovalues)
+├── plot_script.c            # Boxplot generator (gnuplot pipeline)
+├── boxplot_timing.png       # Execution-time boxplot (P vs N)
+├── timing.txt               # Raw execution timing results
+├── job_scripts/              # SLURM submission scripts per configuration
+├── job_output_files/         # SLURM stdout/stderr logs
+└── Group22.pdf               # Detailed project report
 ```
 
 ---
 
-## ⚙️ Compilation & Execution
+## Compilation & Execution
 
-### 1. Compile the MPI program
-
-```bash
-mpicc -o src src.c -lm
-```
-
-### 2. Run with different process counts (locally)
+### 1. Compile
 
 ```bash
-mpirun -np 8  ./src
-mpirun -np 16 ./src
-mpirun -np 32 ./src
+mpicc -O3 -o src src.c -lm
 ```
 
-Execution times are appended to `timing.txt` in the format:
+### 2. Run
 
-```
-Run  P  M  D1  D2  T  Seed  MaxD1  MaxD2  Time
-```
-
-### 3. Running on the supercomputer (SLURM)
+The program takes 12 positional arguments:
 
 ```bash
-sbatch job_scripts/run_8.sh
-sbatch job_scripts/run_16.sh
+mpirun -np <P> ./src <d> <ppn> <px> <py> <pz> <nx> <ny> <nz> <T> <seed> <F> <isovalue>
+```
+
+| Arg | Meaning |
+|---|---|
+| `d` | Stencil order (halo thickness `h = d / 6`) |
+| `ppn` | Processes per node |
+| `px py pz` | Process-grid decomposition (`P = px * py * pz`) |
+| `nx ny nz` | Local sub-domain size per process |
+| `T` | Number of timesteps |
+| `seed` | Random seed for synthetic data generation |
+| `F` | Number of independent scalar fields |
+| `isovalue` | Threshold used for voxel intersection testing |
+
+Example (`P = 32`, `px,py,pz = 4,4,2`):
+
+```bash
+mpirun -np 32 ./src 6 8 4 4 2 30 30 60 5 42 2 0.5
+```
+
+### 3. Cluster execution (SLURM)
+
+```bash
 sbatch job_scripts/run_32.sh
+sbatch job_scripts/run_48.sh
+sbatch job_scripts/run_64.sh
+sbatch job_scripts/run_96.sh
 ```
 
-Each job appends a new `<Run, P, M, D1, D2, T, Seed, MaxD1, MaxD2, Time>` row to `timing.txt` and writes `mpi_<job_id>.out` / `.err` logs to `job_output_files/`.
+Each job appends a timing row to `timing.txt` and writes logs to `job_output_files/`.
+
+### 4. Generate the boxplot
+
+```bash
+gcc plot_script.c -o plot_script
+./plot_script
+```
+
+Output: `boxplot_timing.png`
 
 ---
 
-## Generating the Boxplot
+## Results
 
-**Python/Matplotlib (recommended, used for the results below):**
+### Execution time analysis
 
-```bash
-pip install pandas matplotlib seaborn
-python3 plot_timing_boxplot.py timing.txt -o boxplot_time_vs_process.png
-```
+**Table 1 — Average execution time per configuration**
 
-## 📈 Results
-
-**Table 1 — Execution time (s) by run, process count, and data size**
-
-| P | M | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 |
-|---|---|-------|-------|-------|-------|-------|
-| 8  | 262144  | 0.1170 | 0.2666 | 0.2687 | 0.2818 | 0.2860 |
-| 8  | 1048576 | 0.5966 | 0.6002 | 0.5921 | 0.5939 | 0.6138 |
-| 16 | 262144  | 0.3304 | 0.4928 | 0.4835 | 0.5063 | 0.4798 |
-| 16 | 1048576 | 0.9415 | 0.9213 | 0.9514 | 0.9323 | 0.9538 |
-| 32 | 262144  | 0.7258 | 0.8560 | 0.8542 | 0.8532 | 0.7729 |
-| 32 | 1048576 | 1.2766 | 1.3103 | 1.2914 | 1.2884 | 1.3314 |
-
-**Summary statistics (mean ± std, seconds):**
-
-| P | M = 262144 | M = 1048576 |
-|---|---|---|
-| 8  | 0.244 ± 0.071 | 0.599 ± 0.009 |
-| 16 | 0.459 ± 0.072 | 0.940 ± 0.014 |
-| 32 | 0.812 ± 0.060 | 1.300 ± 0.022 |
+| P | N | px | py | pz | Avg Time (s) |
+|---|---|----|----|----|----|
+| 32 | 120 | 4 | 4 | 2 | 1.635 |
+| 48 | 120 | 6 | 4 | 2 | 1.841 |
+| 64 | 120 | 4 | 4 | 4 | 1.866 |
+| 96 | 120 | 6 | 4 | 4 | 1.918 |
+| 32 | 240 | 4 | 4 | 2 | 13.654 |
+| 48 | 240 | 6 | 4 | 2 | 15.258 |
+| 64 | 240 | 4 | 4 | 4 | 15.618 |
+| 96 | 240 | 6 | 4 | 4 | 16.022 |
 
 ### Boxplot
 
-![Timing variation across processes and data sizes](https://github.com/Harshgoel22/Parallel_Computing_Assignments/blob/e3ff5f677a69bbac7f580939e675fd614d4d1e47/timing_boxplot.png)
+![Execution time boxplot: N=120 vs N=240 across process counts](boxplot_timing.png)
 
-### What the boxplot shows
+*Execution time vs. number of processes (P), with N = 120 (lower cluster) and N = 240 (upper cluster) each shown as separate boxes per P.*
 
-- **Execution time rises monotonically with P.** For both data sizes, median time roughly doubles going from `P = 8 → 16` and increases further from `16 → 32`. This is the signature of **communication overhead dominating** as more processes are added — each process participates in more `D1`/`D2` message exchanges as the system scales.
-- **Larger data size (M) consistently costs more time**, since larger messages take longer to serialize and transfer over MPI, independent of process count. The `M = 1048576` boxes sit clearly above the `M = 262144` boxes at every P.
-- **Spread (box height) grows with P.** At `P = 8` the five runs are tightly clustered (std ≈ 0.07 s or less), but at `P = 32` the spread is visibly wider. This reflects greater sensitivity to scheduling jitter, network contention, and synchronization delays as more processes coordinate.
-- **Outliers appear at low P.** The `P = 8, M = 262144` box shows an outlier point near 0.12 s (Run 1) — a run that happened to have less contention or a faster cold start, which is exactly the kind of anomaly a boxplot is designed to surface at a glance, unlike a bar chart of averages.
-- **Median vs. mean**: because the distributions are slightly right-skewed at higher P (a few slow runs pull the tail up), the boxplot's median line is a more robust "typical performance" indicator than a plain average.
+### What the results show
+
+- **Scaling with problem size (N):** doubling `N` from 120 → 240 increases execution time by roughly **8×** at every process count. Since `2³ = 8`, this matches an `O(N³)` computational complexity — exactly what's expected for a full 3D grid stencil + voxel scan, where the point count grows with the cube of the linear dimension.
+- **Scaling with processes (P):** execution time **rises** as `P` goes from 32 → 48 → 64 → 96, at both grid sizes. Adding processes shrinks each rank's local sub-domain (less local work), but this saving is **outweighed by growing inter-process communication and synchronization cost** — more ranks means more halo-exchange messages and more `MPI_Waitall` synchronization points per timestep.
+- **Variability (box height):** the spread is visibly tighter at `N = 120` than at `N = 240` — larger messages and more voxel work per timestep leave more room for run-to-run jitter (scheduling, network contention) to show up in wall-clock time. A few outlier points (e.g., at `P = 32, N = 240` and `P = 64, N = 240`) reflect occasional slower runs, which the boxplot surfaces immediately, unlike a bar chart of averages.
+- **Net takeaway:** for this workload, weak/strong scaling past `P ≈ 32–48` gives **diminishing (in fact negative) returns** — the communication overhead of `d`-point halo exchange starts to dominate before compute-bound gains from added parallelism can offset it.
+
+### Intersected voxel count analysis
+
+**Table 2 — Isovalue intersection count per iteration** (`Run = 1, P = 32, N = 120, px=4, py=4, pz=2`)
+
+| Iteration | Property 1 | Property 2 |
+|---|---|---|
+| 1 | 311,071 | 312,561 |
+| 2 | 79,123 | 80,927 |
+| 3 | 25,938 | 26,272 |
+| 4 | 13,459 | 13,395 |
+| 5 | 10,807 | 10,864 |
+
+The intersected voxel count **drops sharply and monotonically** across iterations. Each stencil pass averages every point with its neighbours, pulling values toward a local mean and **shrinking the value range within each voxel**. As the range narrows, fewer voxels straddle the fixed isovalue threshold — so the number of true intersections decays iteration over iteration, converging as the field smooths out.
 
 ---
 
 ## Key Concepts Used
 
-1. MPI point-to-point communication (`MPI_Send`, `MPI_Recv`)
-2. Independent-block scheduling to maximize concurrent communication
-3. Distance-based (`D1`, `D2`) parallel data exchange pattern
-4. Performance measurement across repeated runs
-5. Boxplot visualization for variability analysis (Python/Matplotlib)
-6. SLURM job scheduling for cluster execution
+1. 3D Cartesian domain decomposition
+2. Non-blocking MPI point-to-point communication (`MPI_Isend`, `MPI_Irecv`, `MPI_Waitall`)
+3. Custom MPI derived datatypes (`MPI_Type_indexed`) for zero-copy face transfers
+4. Communication–computation overlap (latency hiding)
+5. Halo/ghost-cell exchange pattern
+6. `d`-point stencil computation with boundary-aware weighting/normalization
+7. Isovalue (voxel) intersection extraction with ownership-based deduplication
+8. `MPI_Reduce` for global aggregation (isovalue counts, max execution time)
+9. Boxplot-based performance variability analysis
+10. SLURM job scheduling for cluster execution
 
 ---
 
 ## Conclusions
 
-- Execution time increases with the number of processes due to communication overhead, even though more processes parallelize the underlying computation.
-- For smaller process counts (`P = 8`), execution times are low and stable across runs.
-- As process count increases (`P = 16, 32`), both execution time and run-to-run variability increase, driven by MPI communication and synchronization delays.
-- The algorithm scales reasonably but is sensitive to the distance-based communication pattern (`D1`, `D2`), which introduces extra synchronization cost.
-- Larger data sizes add a roughly constant time overhead across all P, confirming that transfer cost and computation cost scale somewhat independently in this implementation.
+- The algorithm's execution time scales as **`O(N³)`** with grid size, consistent with the volumetric nature of 3D stencil and voxel computations.
+- Execution time **increases with P** across the tested range — communication and synchronization overhead from halo exchange outweighs the benefit of smaller per-process sub-domains.
+- Communication–computation overlap (via non-blocking sends/receives and inner-core-first computation ordering) helps hide latency but does not eliminate the fundamental communication cost that grows with process count.
+- The isovalue intersection count decreasing over iterations is a direct, expected consequence of the stencil's smoothing effect on the field.
+- Custom MPI derived datatypes (`MPI_Type_indexed`) avoid manual packing overhead and keep the halo-exchange code uniform across all boundary cases via `MPI_PROC_NULL`.
 
 ---
 
 ## Possible Improvements
 
-1. Use non-blocking MPI (`MPI_Isend`, `MPI_Irecv`) to reduce waiting and overlap communication with computation
-2. Improve scalability for larger `P` (e.g., collective operations instead of manual point-to-point loops)
+1. Explore non-cubic process-grid decompositions to better balance surface-to-volume ratio (communication vs. computation) per process
+2. Use MPI persistent communication (`MPI_Send_init` / `MPI_Recv_init`) to reduce per-timestep setup overhead across `T` iterations
+3. Profile communication vs. computation time separately (not just wall-clock) to quantify exactly how much of the P=96 slowdown is communication-bound
+4. Explore hybrid MPI+OpenMP to reduce process count (and thus halo-exchange messages) while keeping core utilization high
 
 ---
 
 ## Report
 
-Detailed explanation of the code, communication pattern construction, and results are provided in **`Group22.pdf`**.
+Detailed explanation of the code, decomposition strategy, optimizations, and full results are provided in **`Group22.pdf`**.
